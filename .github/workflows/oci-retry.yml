@@ -2,8 +2,8 @@ name: OCI ARM Auto-Retry
 
 on:
   schedule:
-    # Public repo: keep */10 * * * * (unlimited free minutes)
-    # Private repo: change to */25 * * * * to stay under 2,000 free min/month
+    # Public repo: */10 (unlimited free minutes)
+    # Private repo: */25 to stay under 2,000 free min/month
     - cron: "*/10 * * * *"
   workflow_dispatch:
 
@@ -18,11 +18,8 @@ concurrency:
 env:
   OCI_REGION: "us-chicago-1"
   INSTANCE_NAME: "karyon-arm-vps"
-  # Always Free A1 max is 2 OCPUs / 12 GB RAM total (2026 limit)
-  # Requesting 1 OCPU / 6 GB improves odds of catching a free slot
   OCPUS: "1"
   MEMORY_GB: "6"
-  # Always Free storage is 200 GB total across ALL VMs (drop to 50 if you already have other VMs)
   BOOT_VOLUME_GB: "100"
   OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING: "True"
 
@@ -30,14 +27,12 @@ jobs:
   launch-instance:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-
     steps:
       - name: Cache OCI CLI virtualenv
-        id: cache-oci
-        uses: actions/cache@v6
+        uses: actions/cache@v4
         with:
           path: ~/oci-venv
-          key: oci-cli-venv-ubuntu2404-v1
+          key: oci-cli-venv-ubuntu2404-v2
 
       - name: Install OCI CLI
         run: |
@@ -48,7 +43,7 @@ jobs:
           fi
           echo "$HOME/oci-venv/bin" >> "$GITHUB_PATH"
 
-      - name: Configure OCI Credentials
+      - name: Configure OCI credentials from Repository secrets
         env:
           OCI_USER: ${{ secrets.OCI_USER }}
           OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
@@ -59,31 +54,24 @@ jobs:
           set -euo pipefail
           for var in OCI_USER OCI_TENANCY OCI_FINGERPRINT OCI_KEY_CONTENT OCI_SSH_PUB_KEY; do
             if [ -z "${!var:-}" ]; then
-              echo "ERROR: Missing required GitHub Secret: $var"
+              echo "ERROR: Missing Repository secret: $var"
               exit 1
             fi
           done
-
-          # Strip accidental spaces/newlines from pasted OCIDs and fingerprint
-          CLEAN_USER=$(printf '%s' "$OCI_USER" | tr -d '[:space:]')
-          CLEAN_TENANCY=$(printf '%s' "$OCI_TENANCY" | tr -d '[:space:]')
-          CLEAN_FINGERPRINT=$(printf '%s' "$OCI_FINGERPRINT" | tr -d '[:space:]')
-
           mkdir -p "$HOME/.oci"
-          cat << EOF > "$HOME/.oci/config"
+          cat > "$HOME/.oci/config" <<EOF
           [DEFAULT]
-          user=$CLEAN_USER
-          fingerprint=$CLEAN_FINGERPRINT
-          tenancy=$CLEAN_TENANCY
+          user=$(printf '%s' "$OCI_USER" | tr -d '[:space:]')
+          fingerprint=$(printf '%s' "$OCI_FINGERPRINT" | tr -d '[:space:]')
+          tenancy=$(printf '%s' "$OCI_TENANCY" | tr -d '[:space:]')
           region=$OCI_REGION
           key_file=$HOME/.oci/oci_api_key.pem
           EOF
-
           printf '%s\n' "$OCI_KEY_CONTENT" | tr -d '\r' > "$HOME/.oci/oci_api_key.pem"
           printf '%s\n' "$OCI_SSH_PUB_KEY" | tr -d '\r' > "$HOME/.oci/ssh_key.pub"
           chmod 600 "$HOME/.oci/config" "$HOME/.oci/oci_api_key.pem"
 
-      - name: Try Creating Free ARM Instance (1 OCPU / 6 GB)
+      - name: Try creating free ARM instance
         id: try_launch
         env:
           COMP_ID: ${{ secrets.OCI_TENANCY }}
@@ -91,125 +79,72 @@ jobs:
           set +e
           COMP_ID=$(printf '%s' "$COMP_ID" | tr -d '[:space:]')
 
-          # 1. Verify auth & check if instance already exists
-          INSTANCES_OUT=$(oci compute instance list \
-            --compartment-id "$COMP_ID" \
-            --display-name "$INSTANCE_NAME" 2>&1)
-
-          if [ $? -ne 0 ]; then
-            echo "ERROR: OCI authentication or API call failed:"
-            echo "$INSTANCES_OUT"
-            exit 1
-          fi
-
-          EXISTING=$(echo "$INSTANCES_OUT" | jq -r '.data[]? | select(.["lifecycle-state"] != "TERMINATED" and .["lifecycle-state"] != "TERMINATING") | .id' | head -n 1)
+          INSTANCES_OUT=$(oci compute instance list --compartment-id "$COMP_ID" --display-name "$INSTANCE_NAME" 2>&1)
+          if [ $? -ne 0 ]; then echo "ERROR: OCI auth/API failed:"; echo "$INSTANCES_OUT"; exit 1; fi
+          EXISTING=$(echo "$INSTANCES_OUT" | jq -r '.data[]? | select(.["lifecycle-state"] != "TERMINATED" and .["lifecycle-state"] != "TERMINATING") | .id' | head -n1)
           if [ -n "$EXISTING" ]; then
-            echo "SUCCESS: $INSTANCE_NAME already exists ($EXISTING)."
-            echo "found=true" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "SUCCESS: $INSTANCE_NAME already exists ($EXISTING)"
+            echo "found=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
 
-          # 2. Pick a public subnet (prefer regional subnet so every AD works)
           SUBNET_OUT=$(oci network subnet list --compartment-id "$COMP_ID" 2>&1)
-          if [ $? -ne 0 ]; then
-            echo "ERROR: Failed to list subnets:"
-            echo "$SUBNET_OUT"
-            exit 1
-          fi
+          if [ $? -ne 0 ]; then echo "ERROR: subnet list failed:"; echo "$SUBNET_OUT"; exit 1; fi
 
-          SUBNET_ID=$(echo "$SUBNET_OUT" | jq -r '[.data[]? | select(.["prohibit-public-ip-on-vnic"] == false)] | (map(select(.["availability-domain"] == null)) + .) | .[0].id // empty')
+          IMAGE_OUT=$(oci compute image list --compartment-id "$COMP_ID" \
+            --operating-system "Canonical Ubuntu" --operating-system-version "24.04" \
+            --shape "VM.Standard.A1.Flex" --sort-by TIMECREATED --sort-order DESC 2>&1)
+          if [ $? -ne 0 ]; then echo "ERROR: image list failed:"; echo "$IMAGE_OUT"; exit 1; fi
+          IMAGE_ID=$(echo "$IMAGE_OUT" | jq -r '[.data[]? | select(.["display-name"] | test("Minimal") | not)] | .[0].id // .data[0].id // empty')
 
-          # 3. Pick latest standard Ubuntu 24.04 ARM image (fallback to Minimal)
-          IMAGE_OUT=$(oci compute image list \
-            --compartment-id "$COMP_ID" \
-            --operating-system "Canonical Ubuntu" \
-            --operating-system-version "24.04" \
-            --shape "VM.Standard.A1.Flex" \
-            --sort-by TIMECREATED \
-            --sort-order DESC 2>&1)
-          if [ $? -ne 0 ]; then
-            echo "ERROR: Failed to list ARM images:"
-            echo "$IMAGE_OUT"
-            exit 1
-          fi
-
-          IMAGE_ID=$(echo "$IMAGE_OUT" | jq -r '[.data[]? | select(.["display-name"] | test("Minimal") | not)] | .[0].id // empty')
-          if [ -z "$IMAGE_ID" ]; then
-            IMAGE_ID=$(echo "$IMAGE_OUT" | jq -r '.data[0].id // empty')
-          fi
-
-          if [ -z "$SUBNET_ID" ] || [ -z "$IMAGE_ID" ]; then
-            echo "ERROR: Missing public subnet or Ubuntu 24.04 ARM image."
-            echo "SUBNET_ID=${SUBNET_ID:-MISSING} IMAGE_ID=${IMAGE_ID:-MISSING}"
-            exit 1
-          fi
-
-          # 4. Fetch and shuffle Availability Domains each run
           AD_OUT=$(oci iam availability-domain list --compartment-id "$COMP_ID" 2>&1)
-          if [ $? -ne 0 ]; then
-            echo "ERROR: Failed to list Availability Domains:"
-            echo "$AD_OUT"
-            exit 1
-          fi
-
+          if [ $? -ne 0 ]; then echo "ERROR: AD list failed:"; echo "$AD_OUT"; exit 1; fi
           mapfile -t ADS < <(echo "$AD_OUT" | jq -r '.data[].name' | shuf)
-          if [ "${#ADS[@]}" -eq 0 ]; then
-            echo "ERROR: No Availability Domains returned."
-            exit 1
+
+          if [ -z "$IMAGE_ID" ] || [ "${#ADS[@]}" -eq 0 ]; then
+            echo "ERROR: missing image or ADs"; exit 1
           fi
-
-          echo "Subnet: $SUBNET_ID"
-          echo "Image:  $IMAGE_ID"
-          echo "Shape:  ${OCPUS} OCPU / ${MEMORY_GB} GB RAM / ${BOOT_VOLUME_GB} GB Boot"
-          echo "ADs:    ${ADS[*]}"
-
           SHAPE_CONFIG=$(printf '{"ocpus": %s, "memoryInGBs": %s}' "$OCPUS" "$MEMORY_GB")
+          echo "Image: $IMAGE_ID | ${OCPUS} OCPU / ${MEMORY_GB} GB / ${BOOT_VOLUME_GB} GB | ADs: ${ADS[*]}"
 
-          # 5. Sweep all ADs twice (~45s total, fits inside 1 billed minute)
           for PASS in 1 2; do
             echo "=== Pass $PASS ==="
             for AD in "${ADS[@]}"; do
-              echo "Trying $AD..."
+              # Pick a public subnet valid for THIS AD (regional, or matching AD)
+              SUBNET_ID=$(echo "$SUBNET_OUT" | jq -r --arg ad "$AD" \
+                '[.data[]? | select(.["prohibit-public-ip-on-vnic"] == false)
+                  | select(.["availability-domain"] == null or .["availability-domain"] == $ad)]
+                 | (map(select(.["availability-domain"] == null)) + .) | .[0].id // empty')
+              if [ -z "$SUBNET_ID" ]; then
+                echo "No public subnet for $AD, skipping."; continue
+              fi
+              echo "Trying $AD (subnet $SUBNET_ID)..."
               OUTPUT=$(oci compute instance launch \
-                --compartment-id "$COMP_ID" \
-                --availability-domain "$AD" \
-                --shape "VM.Standard.A1.Flex" \
-                --shape-config "$SHAPE_CONFIG" \
-                --display-name "$INSTANCE_NAME" \
-                --image-id "$IMAGE_ID" \
-                --subnet-id "$SUBNET_ID" \
-                --assign-public-ip true \
+                --compartment-id "$COMP_ID" --availability-domain "$AD" \
+                --shape "VM.Standard.A1.Flex" --shape-config "$SHAPE_CONFIG" \
+                --display-name "$INSTANCE_NAME" --image-id "$IMAGE_ID" \
+                --subnet-id "$SUBNET_ID" --assign-public-ip true \
                 --boot-volume-size-in-gbs "$BOOT_VOLUME_GB" \
                 --ssh-authorized-keys-file "$HOME/.oci/ssh_key.pub" 2>&1)
-
               if echo "$OUTPUT" | grep -q '"lifecycle-state"'; then
-                INSTANCE_ID=$(echo "$OUTPUT" | jq -r '.data.id // empty' 2>/dev/null || true)
-                echo "SUCCESS! Instance created in $AD ($INSTANCE_ID)"
-                echo "found=true" >> "$GITHUB_OUTPUT"
-                exit 0
+                echo "SUCCESS! Instance created in $AD"
+                echo "$OUTPUT" | jq -r '.data.id // empty'
+                echo "found=true" >> "$GITHUB_OUTPUT"; exit 0
               elif echo "$OUTPUT" | grep -qiE "out of host capacity|out of capacity"; then
                 echo "Out of capacity in $AD."
               elif echo "$OUTPUT" | grep -qiE "TooManyRequests|429"; then
-                echo "Rate limited by OCI. Stopping this run cleanly."
-                echo "found=false" >> "$GITHUB_OUTPUT"
-                exit 0
+                echo "Rate limited. Stopping this run cleanly."
+                echo "found=false" >> "$GITHUB_OUTPUT"; exit 0
               elif echo "$OUTPUT" | grep -qiE "LimitExceeded|service limits were exceeded"; then
-                echo "ERROR: Tenancy service limit exceeded. Check existing A1 VMs or boot volumes:"
-                echo "$OUTPUT"
-                exit 1
+                echo "ERROR: service limit exceeded. Check existing A1 VMs/boot volumes:"; echo "$OUTPUT"; exit 1
               elif echo "$OUTPUT" | grep -qiE "InternalError|ServiceUnavailable|500|502|503"; then
-                echo "Transient OCI error in $AD. Continuing..."
+                echo "Transient OCI error in $AD, continuing..."
               else
-                echo "Unexpected error in $AD:"
-                echo "$OUTPUT"
-                exit 1
+                echo "Unexpected error in $AD (continuing to next AD):"; echo "$OUTPUT"
               fi
-
               sleep 6
             done
           done
-
-          echo "No capacity this run. Will retry on next schedule."
+          echo "No capacity this run. Next schedule will retry."
           echo "found=false" >> "$GITHUB_OUTPUT"
 
       - name: Disable workflow after success
@@ -218,5 +153,4 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           WF_FILE=$(basename "${GITHUB_WORKFLOW_REF%@*}")
-          echo "Disabling workflow $WF_FILE..."
           gh workflow disable "$WF_FILE" --repo "${{ github.repository }}"
