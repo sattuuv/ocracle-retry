@@ -26,7 +26,7 @@ env:
 jobs:
   launch-instance:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 9
     steps:
       - name: Cache OCI CLI virtualenv
         uses: actions/cache@v4
@@ -141,7 +141,7 @@ jobs:
               else
                 echo "Unexpected error in $AD (continuing to next AD):"; echo "$OUTPUT"
               fi
-              sleep 6
+              sleep 3
             done
           done
           echo "No capacity this run. Next schedule will retry."
